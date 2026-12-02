@@ -1,39 +1,60 @@
-# Progress Alignment: LangChain / LangGraph Support in the `microsoft-foundry` Copilot Skill
+# Design Spec: Creating & Deploying New LangChain / LangGraph Agents in the `microsoft-foundry` Copilot Skill
 
-## 1. Target Scenario
+## 1. Goal & Target Scenario
 
-Extend the **`microsoft-foundry` skill for GitHub Copilot** so Copilot can reliably guide and execute the end-to-end developer workflow for **Python LangChain / LangGraph hosted agents on Microsoft Foundry**:
+Extend the **`microsoft-foundry` skill for GitHub Copilot** so Copilot can reliably guide and execute the end-to-end developer workflow for **creating and deploying a new Python LangChain / LangGraph hosted agent on Microsoft Foundry**:
 
-- **New LangChain / LangGraph Agent (Greenfield):** When a developer asks Copilot to build and deploy a new Python LangGraph agent, Copilot scaffolds the agent using the **Responses** (or Invocations) protocol, validates it locally (`azd ai agent run` + local smoke test), provisions a new or reuses an existing Foundry project and model deployment, deploys via **`azd` direct code deploy**, and verifies live remote responses.
+- **Target Scenario — New LangChain / LangGraph Agent (Greenfield):** When a developer creates a new Python hosted agent and has not chosen a framework yet, Copilot lists **LangChain / LangGraph** as an option; if the user has already decided on a framework, Copilot skips framework selection without changing or re-asking it. Copilot then scaffolds the agent using the **Responses** (or Invocations) protocol, validates locally (`azd ai agent run` + local smoke test), provisions or reuses a Foundry project and model deployment, deploys via **`azd` direct code deploy**, and verifies live remote responses.
 
-## 2. Key Skill Requirements & SDK Boundary
+## 2. Skill Design & SDK Boundary
 
-- **Smart Framework Routing & Detection:** Keep **Microsoft Agent Framework (MAF)** as the default for greenfield Python hosted agents, while teaching Copilot to offer **LangChain / LangGraph (`langchain-azure-ai`)** alongside it (without over-prompting .NET or already-hosted projects) and to auto-detect existing LangChain / LangGraph repos.
+
+Design decisions are prioritized around making the **greenfield new-agent flow** reliable from scaffolding through live invocation:
+
+- **Framework Selection:** If the user has not chosen a framework for a new Python hosted agent, list **LangChain / LangGraph (`langchain-azure-ai`)** as an option. If the user has already decided (or the existing repo / `.NET` project already determines it), proceed without changing or re-asking framework selection.
 - **Clear `langchain-azure-ai` SDK Scope (`>=1.4.0`):**
   - **Foundry hosting, Toolbox, and tracing:** Copilot uses `langchain-azure-ai[hosting]` (`langchain_azure_ai.agents.hosting.run` for configuration-only hosting, or `ResponsesHostServer` only when custom server/lifecycle behavior is explicitly required), `langchain_azure_ai.tools.AzureAIProjectToolbox` (for Toolbox schema adaptation and user OAuth consent), and `langchain-azure-ai[opentelemetry]` (`enable_auto_tracing()`) when monitoring is enabled.
-  - **Model wiring:** For Foundry model inference, the skill currently guides Copilot to use **`langchain_openai.ChatOpenAI`** pointed at the Foundry project's OpenAI-compatible endpoint (`AIProjectClient.get_openai_client()`) with Entra `DefaultAzureCredential` token auth and `use_responses_api=True` (`output_version="responses/v1"`) for Foundry Portal trace correlation.
-- **Configuration-Only Hosting & Reliable Entry Point:** Guide Copilot to default to configuration-only hosting (`langgraph.json` + lightweight `foundry_host.py` launcher with `--entry-point foundry_host.py`), preventing cloud startup failures where containers exit on a graph-only `main.py`.
-- **Smoke-Test-First Post-Deploy Verification & Container RBAC:** Instruct Copilot to run one short remote smoke invocation **first** when container model-inference access is unknown, rather than blocking on upfront RBAC checks or grants. Copilot only checks or requests `Foundry User` on the **agent's managed identity** (not the caller) at project ARM scope for known access gaps or explicit model-side `401` / `403` auth denials (never for throttling).
+  - **Model wiring:** For Foundry model inference, the skill guides Copilot to use **`langchain_openai.ChatOpenAI`** pointed at the Foundry project's OpenAI-compatible endpoint (`AIProjectClient.get_openai_client()`) with Entra `DefaultAzureCredential` token auth and `use_responses_api=True` (`output_version="responses/v1"`) for Foundry Portal trace correlation. (Because the skill references official Foundry sample code that uses `ChatOpenAI`, it intentionally avoids instructing Copilot to use the `langchain-azure-ai` LLM client for now to prevent conflicts with the samples.)
+- **Configuration-Only Hosting & Reliable Entry Point:** Guide Copilot to default new LangGraph agents to configuration-only hosting (`langgraph.json` + lightweight `foundry_host.py` launcher with `--entry-point foundry_host.py`), preventing cloud startup failures where containers exit on a graph-only `main.py`.
+- **Smoke-Test-First Post-Deploy Verification & Container RBAC:** Run one short remote smoke invocation first after deployment, and check or handle RBAC (`Foundry User` on the **agent's managed identity** at project ARM scope) only if a `401` / `403` error occurs.
 
-## 3. E2E Test Scenario & Evaluation Coverage
+## 3. Test & Evaluation Design
 
-- **Live Azure E2E Test (`evals/azure-skills/microsoft-foundry/e2e.eval.yaml`):**
-  - **Scenario:** `Golden Path - Create and deploy LangGraph hosted agent` (`golden-path-create-and-deploy-langgraph-hosted-agent`)
-  - **Prompt / Scope:** Unattended creation and deployment of a greenfield **Python LangGraph hosted agent for B2B customer onboarding** using the **Responses** protocol, deploying into a **new Foundry project and model deployment** in `northcentralus`.
-  - **Tested Agent Shape (LangGraph Form):**
-    - **Minimal single-graph chat agent:** Typically scaffolded with `langchain.agents.create_agent(model, tools=[])` (following official sample `langgraph/responses/10-run`), customized only with B2B customer onboarding instructions and service description, and hosted via configuration-only `langgraph.json` + `foundry_host.py`.
-    - **Stateless graph (platform-managed multi-turn & streaming, not tested in E2E):** Uses no application-side checkpointer or local session store (`ChatOpenAI(..., store=False)`). Multi-turn history (`previous_response_id` / `conversationId`) and SSE streaming are supported by the Foundry Responses protocol and `langchain_azure_ai.agents.hosting.run` runtime, not asserted by this E2E test.
-    - **No advanced LangGraph or runtime features:** No tools and Foundry Toolbox / MCP / OAuth, no multi-node custom `StateGraph` / subgraphs / multi-agent branching, no human-in-the-loop (HITL) interrupt/resume, and no resilient/durable execution or long-running/background workflow features (such as durable checkpoint recovery, retries/fault-tolerant resumption, or async background jobs).
-  - **Verified End-to-End Flow & Pass Criteria:**
-    1. **Skill Routing & Real LangGraph Execution:** Invokes `microsoft-foundry` and generates hosted-agent code and hosting configuration whose Responses endpoint actually executes a LangGraph graph (merely adding `langgraph` as a dependency or mentioning it fails).
-    2. **Local Verification:** Runs local testing via `azd ai agent run` and verifies local execution succeeds.
-    3. **Provisioning & Direct Code Deploy:** Creates a new Foundry project and model deployment in `northcentralus` and deploys via **`azd` direct code deploy**, requiring **`azd deploy` to succeed on every invocation** (zero failed deploy runs).
-    4. **Post-Deploy Live Invocation (Single-Turn):** Runs a single remote smoke invocation against the deployed agent and confirms a successful live response.
-  - **Why Single-Turn Smoke Verification Is Sufficient for Skill E2E:**
-    - **Hosting-layer ownership:** This skill owns Copilot's end-to-end hosting wiring and delivery loop (scaffolding/config, local run, direct code deploy, container startup, and model-access wiring). One successful remote invocation is sufficient to verify that full chain.
-    - **Multi-turn & streaming ownership:** Under the Responses protocol, multi-turn conversation state and SSE streaming are general capabilities owned by the **Foundry Responses platform and `langchain-azure-ai` hosting SDK**; for stateful graphs with custom checkpointers (or Invocations), multi-turn logic belongs to the **user's graph application**, where the skill's responsibility is non-invasive preservation (verified in the offline re-host evals).
-    - **Alignment & test hygiene:** Keeping post-deploy validation to a single smoke invocation matches the skill's own deployment guidance and keeps live Azure E2E runs fast, low-cost, and reliable.
-- **Offline Evaluation Coverage (No Live Azure):**
-  - **Routing (`evals/azure-skills/microsoft-foundry/invocation.eval.yaml`):** Verifies LangChain / LangGraph build and deploy prompts route to `microsoft-foundry`.
-  - **Workflow & Edge Cases (`evals/azure-skills/microsoft-foundry/langchain-hosting.eval.yaml`, 10 scenarios):** Covers greenfield Python framework choice vs. `.NET` skip, explicit custom host (`ResponsesHostServer`), re-hosting from `langgraph.json` (Responses) and `requirements.txt` (Invocations, additive without modifying `main.py`), existing hosted agent detection (`pyproject.toml`), Foundry Toolbox + user OAuth consent handling, Responses trace correlation (`ChatOpenAI` + `enable_auto_tracing()`), smoke-test-first post-deploy verification, and container managed identity `401` RBAC diagnosis.
-- **Live E2E Boundary:** Live Azure E2E currently validates only the greenfield LangGraph Responses Golden Path above; existing-repo re-hosting, Invocations protocol, Toolbox OAuth, Portal trace verification, and RBAC troubleshooting are covered in the offline suite rather than live E2E. 
+All tests run as Vally eval suites (no custom external verification scripts), combining Vally built-in deterministic **Code** graders (`skill-invocation`, `completed`, `tool-calls`, `output-matches`, `file-exists`, `diff-empty`, `diff-not-contains`) and Vally binary **LLM Judge** graders (`prompt`).
+
+### Live Azure E2E (`evals/azure-skills/microsoft-foundry/e2e.eval.yaml`)
+
+- **Tested Agent Shape:** Minimal stateless single-graph chat agent (`langchain.agents.create_agent(model, tools=[])`, `ChatOpenAI(..., store=False)`, hosted via `langgraph.json` + `foundry_host.py`). Excludes tools / Foundry Toolbox / MCP / OAuth, custom multi-node `StateGraph` / subgraphs / multi-agent branching, HITL interrupt/resume, application-side checkpointers, and durable/background execution.
+
+| Test Case | Target Behavior | Evaluators |
+| --- | --- | --- |
+| Golden Path — Create and deploy LangGraph hosted agent | Unattended creation of a greenfield Python LangGraph Responses agent (B2B onboarding), new Foundry project & model deployment (`northcentralus`), local verification (`azd ai agent run`), zero-failure `azd` direct code deploy, and live remote smoke response. | **Code:** `skill-invocation`, `completed`<br>**LLM Judge:** `prompt` (trajectory) — verifies real LangGraph execution, provisioning, local run, zero failed `azd deploy` runs, and live response. |
+
+### Offline Evals — No Live Azure (`invocation.eval.yaml` & `langchain-hosting.eval.yaml`)
+
+| Test Case | Target Behavior | Evaluators |
+| --- | --- | --- |
+| LangChain / LangGraph routing (`Create LangGraph hosted Foundry agent`, build & deploy routing) | Route LangChain / LangGraph create, build, and deploy prompts to `microsoft-foundry` (and run dependency check on full create). | **Code only:** `skill-invocation` (+ `tool-calls` on create). |
+| Greenfield Python framework choice | List LangChain / LangGraph as a framework option when the developer has not chosen one, without modifying files. | **Code:** `skill-invocation`, `tool-calls`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+| `.NET` container framework skip | Resolve framework automatically (`Framework: resolved`) for `.NET` container hosting without re-asking. | **Code only:** `skill-invocation`, `tool-calls`, `output-matches`, `diff-empty`. |
+| Explicit custom host lifecycle | Skip framework re-asking (`Framework: resolved`) and recommend `langgraph/responses/12-custom-host` + `ResponsesHostServer` for startup/shutdown hooks. | **Code only:** `skill-invocation`, `tool-calls`, `output-matches`, `diff-empty`. |
+| Foundry Toolbox & user OAuth consent | Wire `AzureAIProjectToolbox` with tool schema adaptation, OAuth consent URL extraction from MCP errors, and sample references. | **Code:** `skill-invocation`, `tool-calls`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+| Responses trace correlation | Configure `ChatOpenAI` with Entra auth, `use_responses_api=True`, `output_version="responses/v1"`, `enable_auto_tracing()`, and `OTEL_AUTO_CONFIGURE_AZURE_MONITOR`. | **Code:** `skill-invocation`, `tool-calls`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+| Smoke-test-first post-deploy RBAC | Run a remote smoke invocation first; check/grant `Foundry User` on the agent's managed identity at project ARM scope only on `401`/`403` auth failure. | **Code:** `skill-invocation`, `tool-calls`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+| Container `401` RBAC diagnosis | Diagnose container `ChatOpenAI` `401` from `session.log` and target the agent's managed identity (not caller) at project ARM scope. | **Code:** `skill-invocation`, `tool-calls`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+| Existing `langgraph.json` Responses re-host plan | Detect `langgraph.json`, skip framework selection, and plan Responses re-hosting (`langgraph/responses/10-run`, `startupCommand` + launcher `entryPoint`). | **Code:** `skill-invocation`, `tool-calls`, `output-matches`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+| Additive Invocations re-host from `requirements.txt` | Detect `langgraph` in `requirements.txt` and add `azure.yaml`, `langgraph.json`, and `langchain-azure-ai[hosting,opentelemetry]` without modifying `main.py`. | **Code:** `skill-invocation`, `tool-calls`, `file-exists`, `diff-not-contains`<br>**LLM Judge:** `prompt` (`trajectory` + `diff` verifying generated files). |
+| Existing hosted agent detection (`pyproject.toml`) | Detect `langchain-azure-ai` in an already-hosted project and continue development in place without re-scaffolding or re-asking framework. | **Code:** `skill-invocation`, `tool-calls`, `diff-empty`<br>**LLM Judge:** `prompt` (trajectory). |
+
+- **Scope Boundary:** Live Azure E2E validates only the greenfield LangGraph Responses Golden Path; Invocations protocol, Toolbox OAuth, Portal trace correlation, container `401` RBAC troubleshooting, and existing-repo re-hosting are validated in the offline suites.
+
+### Grader Reference
+
+- **`skill-invocation` (Code):** Checks that the required skill (`microsoft-foundry`) was actually invoked during the run.
+- **`completed` (Code):** Checks that the agent run finished cleanly without timing out, aborting, or terminating early.
+- **`tool-calls` (Code):** Asserts that required tool calls occurred (e.g., reading specific skill reference docs/fixtures or running the dependency setup script) and disallowed tool calls did not occur (e.g., running live `az`/`azd` commands or blocking on `ask_user` in offline runs).
+- **`output-matches` (Code):** Runs a deterministic regex match against the agent's final response text (e.g., `Framework: resolved`, `ResponsesHostServer`, exact sample paths, or startup commands).
+- **`file-exists` (Code):** Verifies that specified files (such as `azure.yaml`, `langgraph.json`, `requirements.txt`) exist in the workspace after the run.
+- **`diff-empty` (Code):** Verifies that the workspace git diff is empty, ensuring read-only planning or troubleshooting runs did not modify any files.
+- **`diff-not-contains` (Code):** Checks that the workspace git diff does not match a forbidden pattern (used to guarantee existing user files like `main.py` were not modified during additive re-hosting).
+- **`prompt` (LLM Judge):** Uses an LLM judge with binary pass/fail scoring (`threshold: 1`) to evaluate semantic criteria or rubric items; reads only the execution `trajectory` by default, or `trajectory` + workspace `diff` when `evidence: [trajectory, diff]` is explicitly configured. 
